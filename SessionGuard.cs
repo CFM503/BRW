@@ -26,19 +26,20 @@ namespace EBSBrowser
         private const int MaxAttempts = 3;
         private const int AttemptSpacingSeconds = 20;
         private const int RescueWindowMinutes = 5;
-        private const int MinIdleSecondsForFormsFrame = 20;
         private const int MinIdleSecondsForNativeDialog = 3;
 
         private static Timer guardTimer;
         private static AppConfig currentConfig;
 
         private static readonly HashSet<IntPtr> seenWindows = new HashSet<IntPtr>();
+        private static readonly HashSet<IntPtr> seenErrorDialogs = new HashSet<IntPtr>();
         private static int attemptsThisEpisode = 0;
         private static DateTime lastAttemptTime = DateTime.MinValue;
         private static DateTime lastDialogCheckRequest = DateTime.MinValue;
         private static bool episodeNotified = false;
         private static bool lockedNotified = false;
         private static bool idleSkipNotified = false;
+        private static bool formsFrameSkipLogged = false;
         private static DateTime lastLoginSubmitTime = DateTime.MinValue;
         private static string lastLoginSubmitUrl = "";
 
@@ -54,6 +55,12 @@ namespace EBSBrowser
         public static bool IsRescueActive
         {
             get { return DateTime.Now < RescueActiveUntil; }
+        }
+
+        public static void ActivateRescueWindow(int minutes = RescueWindowMinutes)
+        {
+            RescueActiveUntil = DateTime.Now.AddMinutes(Math.Max(1, minutes));
+            loginSubmitsThisEpisode = 0;
         }
 
         public static void Start(AppConfig config)
@@ -135,6 +142,7 @@ namespace EBSBrowser
         private class JavaWindows
         {
             public IntPtr DecisionDialog = IntPtr.Zero;  // native dialog titled 决定/Decision
+            public IntPtr ErrorDialog = IntPtr.Zero;     // native dialog titled Forms/错误/Error
             public IntPtr FormsFrame = IntPtr.Zero;      // main Oracle Applications frame
         }
 
@@ -193,6 +201,13 @@ namespace EBSBrowser
                 {
                     result.DecisionDialog = hWnd;
                 }
+                else if (cls.IndexOf("Dialog", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                         (title.Equals("Forms", StringComparison.OrdinalIgnoreCase) ||
+                          title.IndexOf("错误", StringComparison.Ordinal) >= 0 ||
+                          title.IndexOf("Error", StringComparison.OrdinalIgnoreCase) >= 0))
+                {
+                    result.ErrorDialog = hWnd;
+                }
                 else if (title.IndexOf("Oracle Applications", StringComparison.OrdinalIgnoreCase) >= 0 ||
                          title.IndexOf("Oracle Forms", StringComparison.OrdinalIgnoreCase) >= 0 ||
                          title.IndexOf("EBSPROD", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -212,6 +227,7 @@ namespace EBSBrowser
             }, IntPtr.Zero);
 
             seenWindows.RemoveWhere(h => !alive.Contains(h));
+            seenErrorDialogs.RemoveWhere(h => !alive.Contains(h));
             return result;
         }
 
@@ -237,6 +253,14 @@ namespace EBSBrowser
         {
             JavaWindows jw = ScanJavaWindows();
 
+            // Never auto-dismiss native Forms/Error dialogs (pressing Enter on FRM-92101 clicks 确定 and exits Forms!)
+            if (jw.ErrorDialog != IntPtr.Zero && !seenErrorDialogs.Contains(jw.ErrorDialog))
+            {
+                seenErrorDialogs.Add(jw.ErrorDialog);
+                NativeMethods.Log("SessionGuard", "Forms error dialog visible (NOT auto-dismissing): " + NativeMethods.DescribeWindow(jw.ErrorDialog));
+                Raise(OnSessionRescued, "检测到 Forms 异常弹窗，已避免自动关闭，请查看并确认当前表单状态");
+            }
+
             // A native decision dialog appeared => verify the session immediately (debounced)
             if (jw.DecisionDialog != IntPtr.Zero && (DateTime.Now - lastDialogCheckRequest).TotalSeconds > 15)
             {
@@ -260,6 +284,7 @@ namespace EBSBrowser
                 episodeNotified = false;
                 lockedNotified = false;
                 idleSkipNotified = false;
+                formsFrameSkipLogged = false;
                 return;
             }
 
@@ -285,18 +310,21 @@ namespace EBSBrowser
             if (attemptsThisEpisode >= MaxAttempts) return;
             if ((DateTime.Now - lastAttemptTime).TotalSeconds < AttemptSpacingSeconds) return;
 
-            // Target: native dialog if visible; otherwise (lightweight in-frame alert) the Forms frame,
-            // but only after TWO consecutive Expired verdicts to rule out a one-off misjudgement.
+            // Safety rule: ONLY press Enter when a verified native 决定/Decision dialog is present.
+            // Never press Enter blindly into the main SunAwtFrame (Forms alerts like FRM-92101 use Enter=确定 which exits Forms,
+            // and pressing Enter before any dialog appears triggers unwanted form/Navigator actions!).
             IntPtr target = jw.DecisionDialog;
-            string mode = "native-dialog";
-            int requiredIdleSeconds = MinIdleSecondsForNativeDialog;
             if (target == IntPtr.Zero)
             {
-                if (jw.FormsFrame == IntPtr.Zero || snap.ConsecutiveExpired < 2) return;
-                target = jw.FormsFrame;
-                mode = "forms-frame";
-                requiredIdleSeconds = MinIdleSecondsForFormsFrame;
+                if (jw.FormsFrame != IntPtr.Zero && !formsFrameSkipLogged)
+                {
+                    formsFrameSkipLogged = true;
+                    NativeMethods.Log("SessionGuard", "ICX expired while Forms frame is open, but no native 决定/Decision dialog detected; skipping blind Enter to avoid unintended form action / FRM-92101 exit.");
+                }
+                return;
             }
+            string mode = "native-dialog";
+            int requiredIdleSeconds = MinIdleSecondsForNativeDialog;
 
             double idleSeconds = NativeMethods.GetUserIdleSeconds();
             if (idleSeconds < requiredIdleSeconds)

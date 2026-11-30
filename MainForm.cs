@@ -6,7 +6,7 @@ namespace EBSBrowser
 {
     public class MainForm : Form
     {
-        public const string AppVersion = "1.1.3";
+        public const string AppVersion = "1.1.4";
         private AppConfig config;
         private TabControl tabControl;
 
@@ -24,6 +24,11 @@ namespace EBSBrowser
         private ToolStripButton btnKeepAlive;
         private ToolStripButton btnSettings;
         private ProgressBar progressBar;
+        private Panel pnlSessionAlert;
+        private Label lblSessionAlert;
+        private Button btnReauthEbs;
+        private Button btnDismissAlert;
+        private bool sessionAlertDismissed = false;
         private StatusStrip statusStrip;
         private ToolStripStatusLabel lblStatus;
         private ToolStripStatusLabel lblZoom;
@@ -96,7 +101,7 @@ namespace EBSBrowser
 
             btnRefresh = new ToolStripButton("🔄 刷新");
             btnRefresh.ToolTipText = "刷新页面 (F5)";
-            btnRefresh.Click += delegate { ExtendedWebBrowser b = GetCurrentBrowser(); if (b != null) b.Refresh(); };
+            btnRefresh.Click += delegate { RefreshBrowserSafely(GetCurrentBrowser()); };
 
             btnHome = new ToolStripButton("🏠 燃气门户");
             btnHome.ToolTipText = "返回登录门户首页";
@@ -184,6 +189,43 @@ namespace EBSBrowser
             progressBar.Visible = false;
             progressBar.Style = ProgressBarStyle.Continuous;
 
+            // --- Session Expired Alert Banner (hidden unless KeepAlive confirms Expired) ---
+            pnlSessionAlert = new Panel();
+            pnlSessionAlert.Dock = DockStyle.Top;
+            pnlSessionAlert.Height = 38;
+            pnlSessionAlert.BackColor = Color.FromArgb(254, 243, 199);
+            pnlSessionAlert.Padding = new Padding(10, 4, 10, 4);
+            pnlSessionAlert.Visible = false;
+
+            btnDismissAlert = new Button();
+            btnDismissAlert.Dock = DockStyle.Right;
+            btnDismissAlert.Width = 64;
+            btnDismissAlert.Text = "忽略";
+            btnDismissAlert.FlatStyle = FlatStyle.System;
+            btnDismissAlert.Click += delegate
+            {
+                sessionAlertDismissed = true;
+                pnlSessionAlert.Visible = false;
+            };
+
+            btnReauthEbs = new Button();
+            btnReauthEbs.Dock = DockStyle.Right;
+            btnReauthEbs.Width = 152;
+            btnReauthEbs.Text = "🔑 一键重新认证 EBS";
+            btnReauthEbs.FlatStyle = FlatStyle.System;
+            btnReauthEbs.Click += delegate { OpenReauthTab(); };
+
+            lblSessionAlert = new Label();
+            lblSessionAlert.Dock = DockStyle.Fill;
+            lblSessionAlert.TextAlign = ContentAlignment.MiddleLeft;
+            lblSessionAlert.ForeColor = Color.FromArgb(146, 64, 14);
+            lblSessionAlert.Font = this.boldTabFont;
+            lblSessionAlert.Text = "⚠ EBS 会话已失效（可能已达服务器 4 小时上限）。请先保存当前表单数据，再点击右侧重新认证，避免直接新开表单触发 FRM-92101 退出！";
+
+            pnlSessionAlert.Controls.Add(lblSessionAlert);
+            pnlSessionAlert.Controls.Add(btnReauthEbs);
+            pnlSessionAlert.Controls.Add(btnDismissAlert);
+
             // --- Bottom Status Strip ---
             statusStrip = new StatusStrip();
             statusStrip.BackColor = Color.FromArgb(241, 245, 249);
@@ -228,6 +270,7 @@ namespace EBSBrowser
 
             // Layout assembly
             this.Controls.Add(tabControl);
+            this.Controls.Add(pnlSessionAlert);
             this.Controls.Add(progressBar);
             this.Controls.Add(toolStrip);
             this.Controls.Add(statusStrip);
@@ -237,6 +280,7 @@ namespace EBSBrowser
 
         private void MainForm_Load(object sender, EventArgs e)
         {
+            NativeMethods.PreventSleep();
             KeepAliveService.SetConfiguredHomeUrl(config.HomeUrl);
 
             // Create first tab
@@ -298,21 +342,26 @@ namespace EBSBrowser
             if (!isKeepAliveEnabled) return;
             KeepAliveSnapshot snap = KeepAliveService.GetSnapshot();
             SessionState s = snap.State;
-            string tip = string.Format("上次检测: {0:yyyy-MM-dd HH:mm:ss}\r\n上次确认在线: {1}\r\nEBS 地址: {2}\r\n结果: {3}\r\n（点击可立即检测一次）",
+            string tip = string.Format("上次检测: {0:yyyy-MM-dd HH:mm:ss}\r\n上次确认在线: {1}\r\nEBS 地址: {2}\r\nEBS 结果: {3}\r\n门户状态: {4} ({5})\r\n（点击可立即检测一次）",
                 snap.LastCheckTime,
                 snap.LastAliveTime == DateTime.MinValue ? "无" : snap.LastAliveTime.ToString("yyyy-MM-dd HH:mm:ss"),
                 snap.EbsBase + (snap.EbsSeen ? "" : " (默认, 尚未打开 EBS)"),
-                snap.LastDetail);
+                snap.LastDetail,
+                snap.PortalState,
+                snap.LastPortalDetail ?? "未知");
             lblKeepAlive.ToolTipText = tip;
             switch (s)
             {
                 case SessionState.Alive:
                     lblKeepAlive.Text = string.Format("⚡ EBS 会话在线 (已确认 {0:HH:mm})", snap.LastAliveTime);
                     lblKeepAlive.ForeColor = Color.FromArgb(16, 128, 64);
+                    sessionAlertDismissed = false;
+                    if (pnlSessionAlert != null) pnlSessionAlert.Visible = false;
                     break;
                 case SessionState.Expired:
                     lblKeepAlive.Text = string.Format("⛔ EBS 会话已失效 ({0:HH:mm})", snap.LastCheckTime);
                     lblKeepAlive.ForeColor = Color.FromArgb(200, 30, 30);
+                    if (pnlSessionAlert != null && !sessionAlertDismissed) pnlSessionAlert.Visible = true;
                     break;
                 default:
                     lblKeepAlive.Text = string.Format("⚡ 防超时: 待确认 ({0:HH:mm})", snap.LastCheckTime);
@@ -327,12 +376,58 @@ namespace EBSBrowser
             {
                 this.BeginInvoke(new Action(delegate
                 {
+                    sessionAlertDismissed = false;
                     UpdateKeepAliveStatus();
                     lblStatus.Text = msg;
-                    ShowBalloon("EBS 会话已失效", config.AutoRescue ? "正在尝试自动恢复（点击【是】并重新登录）…" : "请手动点击【是】重新登录。", ToolTipIcon.Warning);
+                    ShowBalloon("EBS 会话已失效", "已达会话有效期上限。请先保存表单数据，再点击工作台上方【一键重新认证 EBS】恢复会话，避免触发 FRM-92101。", ToolTipIcon.Warning);
                 }));
             }
             catch {}
+        }
+
+        private void OpenReauthTab()
+        {
+            try
+            {
+                string targetUrl = KeepAliveService.EbsSeen
+                    ? (KeepAliveService.EbsBase + "/OA_HTML/ssologin")
+                    : config.HomeUrl;
+                if (config.AutoFillLogin && !string.IsNullOrEmpty(config.SavedUsername) && !string.IsNullOrEmpty(config.SavedPasswordCipher))
+                {
+                    SessionGuard.ActivateRescueWindow(5);
+                }
+                NativeMethods.Log("Auth", "User triggered 1-click re-auth: " + targetUrl);
+                CreateNewTab("重新登录 EBS", targetUrl, true);
+            }
+            catch (Exception ex)
+            {
+                NativeMethods.Log("Auth_Error", ex.Message);
+            }
+        }
+
+        private void RefreshBrowserSafely(ExtendedWebBrowser b)
+        {
+            if (b == null || b.IsDisposed) return;
+            string curUrl = b.Url != null ? b.Url.ToString() : "";
+            if (curUrl.IndexOf("frmservlet", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                curUrl.IndexOf("runforms.jsp", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                DialogResult dr = MessageBox.Show(
+                    "该页签为 Oracle Forms 启动页（一次性 ticket）。直接刷新会重复提交已失效凭证，容易触发 FRM-92101 弹窗并导致 Forms 退出！\r\n\r\n是否改为打开一个新的 EBS 主页标签页？\r\n（点击【是】打开新主页，【否】取消本次刷新）",
+                    "防 FRM-92101 刷新保护",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button1);
+                if (dr == DialogResult.Yes)
+                {
+                    string home = KeepAliveService.EbsSeen
+                        ? (KeepAliveService.EbsBase + "/OA_HTML/OA.jsp?OAFunc=OANEWHOMEPAGE")
+                        : config.HomeUrl;
+                    CreateNewTab("EBS 主页", home, true);
+                }
+                return;
+            }
+            b.Refresh();
         }
 
         private void SessionGuard_OnSessionRescued(string msg)
@@ -399,12 +494,20 @@ namespace EBSBrowser
                     b.SetZoom(currentZoom);
                 }
 
-                // Attempt auto-filling saved login credentials
+                // Attempt auto-filling saved login credentials (with SPA retry for IAM login pages)
                 TryAutoFillCredentials(b);
+
+                // Immediately re-verify EBS state when a tab lands on EBS OA.jsp while not Alive
+                string completedUrl = args.Url != null ? args.Url.ToString() : "";
+                if (completedUrl.IndexOf("/OA_HTML/OA.jsp", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    completedUrl.IndexOf("Login", StringComparison.OrdinalIgnoreCase) < 0 &&
+                    KeepAliveService.State != SessionState.Alive)
+                {
+                    KeepAliveService.CheckNowAsync("navigated-to-ebs");
+                }
 
                 // Auto-close orphan tabs that were only opened to trigger an EBS/file download (e.g. FNDWRR.exe)
                 // and ended up on IE's "导航已取消" (navcancl.htm) page.
-                string completedUrl = args.Url != null ? args.Url.ToString() : "";
                 string docTitleNow = b.DocumentTitle ?? "";
                 bool isNavCanceled =
                     docTitleNow == "导航已取消" ||
@@ -731,7 +834,7 @@ namespace EBSBrowser
             ToolStripMenuItem miRefresh = new ToolStripMenuItem("🔄 刷新此页签");
             miRefresh.Click += delegate
             {
-                if (browser != null && !browser.IsDisposed) browser.Refresh();
+                RefreshBrowserSafely(browser);
             };
 
             ToolStripMenuItem miClose = new ToolStripMenuItem("❌ 关闭此页签");
@@ -858,13 +961,13 @@ namespace EBSBrowser
                     .Replace("\u2029", "\\u2029");
         }
 
-        private void TryAutoFillCredentials(ExtendedWebBrowser targetBrowser)
+        private void TryAutoFillCredentials(ExtendedWebBrowser targetBrowser, int retryAttempt = 0)
         {
             try
             {
                 if (!config.AutoFillLogin) return;
                 if (string.IsNullOrEmpty(config.SavedUsername) || string.IsNullOrEmpty(config.SavedPasswordCipher)) return;
-                if (targetBrowser == null || targetBrowser.Document == null || targetBrowser.Url == null) return;
+                if (targetBrowser == null || targetBrowser.IsDisposed || targetBrowser.Document == null || targetBrowser.Url == null) return;
 
                 // Strictly verify scheme + enterprise domain allowlist before injecting credentials
                 if (!KeepAliveService.IsTrustedCredentialUri(targetBrowser.Url)) return;
@@ -903,10 +1006,39 @@ namespace EBSBrowser
                     "})();";
                 object filled = targetBrowser.Document.InvokeScript("eval", new object[] { script });
 
-                // During an active session rescue (after 【是】 was clicked), also submit the form,
-                // limited per episode so a wrong password can never lock the account.
                 string pageUrl = targetBrowser.Url.AbsoluteUri;
-                if ("filled".Equals(filled as string) && SessionGuard.IsRescueActive && SessionGuard.TryConsumeLoginSubmit(pageUrl))
+                if (!"filled".Equals(filled as string))
+                {
+                    // Retry briefly on SPA login pages (e.g. iam.chinagasholdings.com/ac/#/index) that render inputs after DocumentCompleted
+                    if (retryAttempt < 4 &&
+                        (pageUrl.IndexOf("iam.", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                         pageUrl.IndexOf("login", StringComparison.OrdinalIgnoreCase) >= 0))
+                    {
+                        string expectedUrl = pageUrl;
+                        Timer spaTimer = new Timer();
+                        spaTimer.Interval = 700;
+                        spaTimer.Tick += delegate
+                        {
+                            spaTimer.Stop();
+                            spaTimer.Dispose();
+                            try
+                            {
+                                if (!targetBrowser.IsDisposed && targetBrowser.Url != null &&
+                                    string.Equals(targetBrowser.Url.AbsoluteUri, expectedUrl, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    TryAutoFillCredentials(targetBrowser, retryAttempt + 1);
+                                }
+                            }
+                            catch { }
+                        };
+                        spaTimer.Start();
+                    }
+                    return;
+                }
+
+                // During an active session rescue (after 【是】 or 1-click re-auth was clicked), also submit the form,
+                // limited per episode so a wrong password can never lock the account.
+                if (SessionGuard.IsRescueActive && SessionGuard.TryConsumeLoginSubmit(pageUrl))
                 {
                     string submitScript = "(function(){" +
                         "try{" +
@@ -955,8 +1087,8 @@ namespace EBSBrowser
             {
                 NativeMethods.PreventSleep();
 
-                // 1. Verified keep-alive: native ping (with real result) + hidden EBS home page refresh
-                KeepAliveService.RunCycle(this);
+                // 1. Verified keep-alive: native ping (with real result) + hidden EBS home page refresh (only when Alive)
+                KeepAliveService.RunCycle(this, config != null && config.AutoRescue);
 
                 // 2. Forms AWT Canvas and input message pump pulse
                 int pulsedForms = NativeMethods.PulseFormsActivity();
@@ -1037,14 +1169,20 @@ namespace EBSBrowser
                     return false;
                 }
 
+                KeepAliveSnapshot snap = KeepAliveService.GetSnapshot();
+                string skipEbsXhr = snap.State == SessionState.Expired ? "true" : "false";
+                string skipPortalXhr = snap.PortalState == SessionState.Expired ? "true" : "false";
+
                 // Send dynamic XHR request to refresh EBS / portal / general web sessions
                 string script = "(function(){" +
                     "try{" +
                     "  var host = window.location.protocol + '//' + window.location.host;" +
                     "  var href = window.location.href;" +
                     "  var isEbs = (host.indexOf('ebs.') !== -1 || href.indexOf('/OA_HTML/') !== -1 || href.indexOf('/forms/') !== -1);" +
-                    "  var isPortal = (host.indexOf('portal.') !== -1 || href.indexOf('chinagas') !== -1);" +
-                    "  if(isEbs){" +
+                    "  var isPortal = (!isEbs && host.indexOf('portal.') !== -1);" +
+                    "  var skipEbs = " + skipEbsXhr + ";" +
+                    "  var skipPortal = " + skipPortalXhr + ";" +
+                    "  if(isEbs && !skipEbs){" +
                     "    var xhr = new XMLHttpRequest();" +
                     "    xhr.open('GET', host + '/OA_HTML/OA.jsp?OAFunc=OANEWHOMEPAGE&_ka=' + (new Date()).getTime(), true);" +
                     "    xhr.withCredentials = true;" +
@@ -1052,7 +1190,7 @@ namespace EBSBrowser
                     "    var img = new Image();" +
                     "    img.src = host + '/OA_HTML/cabo/images/skyros/t.gif?_t=' + (new Date()).getTime();" +
                     "  }" +
-                    "  if(isPortal){" +
+                    "  if(isPortal && !skipPortal){" +
                     "    var xhr2 = new XMLHttpRequest();" +
                     "    xhr2.open('GET', host + '/group/frontend?_ka=' + (new Date()).getTime(), true);" +
                     "    xhr2.withCredentials = true;" +
@@ -1062,7 +1200,7 @@ namespace EBSBrowser
                     "    xhr3.withCredentials = true;" +
                     "    xhr3.send(null);" +
                     "  }" +
-                    "  if(!isEbs && !isPortal && (window.location.protocol === 'http:' || window.location.protocol === 'https:')){" +
+                    "  if(!isEbs && !isPortal && host.indexOf('iam.') === -1 && (window.location.protocol === 'http:' || window.location.protocol === 'https:')){" +
                     "    var sep = href.indexOf('?') === -1 ? '?' : '&';" +
                     "    var pingUrl = href.split('#')[0] + sep + '_ka=' + (new Date()).getTime();" +
                     "    var xhrGen = new XMLHttpRequest();" +
@@ -1098,6 +1236,7 @@ namespace EBSBrowser
                 btnKeepAlive.Text = "⚡ 防超时: 关";
                 btnKeepAlive.ForeColor = Color.FromArgb(120, 120, 120);
                 lblKeepAlive.Text = "⚡ 防超时: 已关闭";
+                if (pnlSessionAlert != null) pnlSessionAlert.Visible = false;
                 keepAliveTimer.Stop();
                 SessionGuard.Stop();
             }
@@ -1124,8 +1263,7 @@ namespace EBSBrowser
             }
             else if (e.KeyCode == Keys.F5)
             {
-                ExtendedWebBrowser b = GetCurrentBrowser();
-                if (b != null) b.Refresh();
+                RefreshBrowserSafely(GetCurrentBrowser());
                 e.Handled = true;
             }
             else if (e.Alt && e.KeyCode == Keys.Left)
@@ -1219,6 +1357,7 @@ namespace EBSBrowser
             // Legitimate exit allowed
             try
             {
+                NativeMethods.RestoreSleep();
                 if (trayIcon != null) { trayIcon.Visible = false; trayIcon.Dispose(); trayIcon = null; }
                 KeepAliveService.DisposeHiddenBrowser();
             }

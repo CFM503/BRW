@@ -17,6 +17,7 @@ namespace EBSBrowser
         private CheckBox chkAutoFill;
         private Button btnClearCred;
         private CheckBox chkKeepAliveAllTabs;
+        private CheckBox chkAutoRescue;
         private TextBox txtKeepAliveDomains;
 
         public SettingsForm(AppConfig currentConfig)
@@ -28,7 +29,7 @@ namespace EBSBrowser
         private void InitializeComponent()
         {
             this.Text = "浏览器与工作台设置 - v" + MainForm.AppVersion;
-            this.ClientSize = new Size(560, 545);
+            this.ClientSize = new Size(560, 570);
             this.FormBorderStyle = FormBorderStyle.FixedDialog;
             this.MaximizeBox = false;
             this.MinimizeBox = false;
@@ -69,10 +70,18 @@ namespace EBSBrowser
                 Text = config.KeepAliveDomains ?? ""
             };
 
+            chkAutoRescue = new CheckBox()
+            {
+                Text = "会话失效后自动辅助恢复（静默 SSO 续期 / 自动确认原生【是】弹窗）",
+                Location = new Point(130, 237),
+                AutoSize = true,
+                Checked = config.AutoRescue
+            };
+
             // --- 账号密码安全凭据存储 ---
             GroupBox grpLogin = new GroupBox();
             grpLogin.Text = "门户登录凭据（Windows DPAPI 高强度安全加密保存在本机）";
-            grpLogin.Location = new Point(20, 245);
+            grpLogin.Location = new Point(20, 270);
             grpLogin.Size = new Size(515, 225);
 
             Label lblUser = new Label() { Text = "工号/账号:", Location = new Point(20, 33), AutoSize = true };
@@ -126,10 +135,10 @@ namespace EBSBrowser
             grpLogin.Controls.Add(lblSecurityTip);
 
             // --- 底部按钮 ---
-            Button btnSave = new Button() { Text = "保存设置", DialogResult = DialogResult.OK, Location = new Point(325, 492), Size = new Size(95, 32) };
+            Button btnSave = new Button() { Text = "保存设置", DialogResult = DialogResult.OK, Location = new Point(325, 515), Size = new Size(95, 32) };
             btnSave.Click += BtnSave_Click;
 
-            Button btnCancel = new Button() { Text = "取消", DialogResult = DialogResult.Cancel, Location = new Point(435, 492), Size = new Size(95, 32) };
+            Button btnCancel = new Button() { Text = "取消", DialogResult = DialogResult.Cancel, Location = new Point(435, 515), Size = new Size(95, 32) };
 
             this.Controls.Add(lblTitle);
             this.Controls.Add(txtTitle);
@@ -144,6 +153,7 @@ namespace EBSBrowser
             this.Controls.Add(chkKeepAliveAllTabs);
             this.Controls.Add(lblDomains);
             this.Controls.Add(txtKeepAliveDomains);
+            this.Controls.Add(chkAutoRescue);
             this.Controls.Add(grpLogin);
             this.Controls.Add(btnSave);
             this.Controls.Add(btnCancel);
@@ -166,6 +176,7 @@ namespace EBSBrowser
             config.KeepAliveMinutes = (int)numKeepAlive.Value;
             config.KeepAliveAllTabs = chkKeepAliveAllTabs.Checked;
             config.KeepAliveDomains = (txtKeepAliveDomains.Text ?? "").Trim();
+            config.AutoRescue = chkAutoRescue.Checked;
             config.AutoFillLogin = chkAutoFill.Checked;
 
             // Save encrypted credentials

@@ -107,6 +107,17 @@ namespace EBSBrowser
             }
         }
 
+        public static void RestoreSleep()
+        {
+            try
+            {
+                SetThreadExecutionState(ES_CONTINUOUS);
+            }
+            catch
+            {
+            }
+        }
+
         public static void ClearSession()
         {
             try
@@ -396,8 +407,11 @@ namespace EBSBrowser
                         PostMessage(hWnd, WM_MOUSEMOVE, IntPtr.Zero, pt1);
                         PostMessage(hWnd, WM_MOUSEMOVE, IntPtr.Zero, pt2);
 
-                        PostMessage(hWnd, WM_KEYDOWN, (IntPtr)VK_SHIFT, IntPtr.Zero);
-                        PostMessage(hWnd, WM_KEYUP, (IntPtr)VK_SHIFT, (IntPtr)0xC0000001);
+                        if (GetUserIdleSeconds() >= 10)
+                        {
+                            PostMessage(hWnd, WM_KEYDOWN, (IntPtr)VK_SHIFT, IntPtr.Zero);
+                            PostMessage(hWnd, WM_KEYUP, (IntPtr)VK_SHIFT, unchecked((IntPtr)(int)0xC0000001));
+                        }
 
                         // 2. Also post to internal SunAwtCanvas controls
                         EnumChildWindows(hWnd, delegate (IntPtr childHwnd, IntPtr lChild)
