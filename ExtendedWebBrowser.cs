@@ -12,6 +12,8 @@ namespace EBSBrowser
         private WebBrowserExtendedEvents events;
 
         public bool SuppressDialogs { get; set; }
+        /// <summary>True for the background keep-alive browser so routine subframe navigations do not flood debug.log.</summary>
+        public bool IsHiddenKeepAlive { get; set; }
 
         public event EventHandler<NewWindow2EventArgs> NewWindow2Event;
         public event EventHandler<NewWindow3EventArgs> NewWindow3Event;
@@ -57,6 +59,7 @@ namespace EBSBrowser
             {
                 if (this.Document != null && this.Document.Window != null)
                 {
+                    this.Document.Window.Error -= DocumentWindow_Error;
                     this.Document.Window.Error += DocumentWindow_Error;
                 }
             }
@@ -220,7 +223,11 @@ namespace EBSBrowser
                 {
                     if (hostBrowser != null && hostBrowser.SuppressDialogs)
                     {
-                        lpResult = 1; // IDOK
+                        uint btnFlags = dwType & 0x0000000FU;
+                        // MB_YESNOCANCEL (3) / MB_YESNO (4) -> IDNO (7); MB_OKCANCEL (1) -> IDCANCEL (2); default -> IDOK (1)
+                        if (btnFlags == 3 || btnFlags == 4) lpResult = 7;
+                        else if (btnFlags == 1) lpResult = 2;
+                        else lpResult = 1;
                         return 0;
                     }
                     // Preserve genuine webpage alert / confirm dialogs if needed
@@ -421,6 +428,7 @@ namespace EBSBrowser
         {
             try
             {
+                if (browser != null && browser.IsHiddenKeepAlive) return;
                 string u = URL != null ? URL.ToString() : "";
                 string f = TargetFrameName != null ? TargetFrameName.ToString() : "";
                 NativeMethods.Log("Nav", string.Format("BeforeNavigate2: URL={0}, Frame={1}", u, f));
@@ -437,6 +445,7 @@ namespace EBSBrowser
         {
             try
             {
+                if (browser != null && browser.IsHiddenKeepAlive) return;
                 string u = URL != null ? URL.ToString() : "";
                 NativeMethods.Log("Nav", "NavigateComplete2: URL=" + u);
             }
@@ -447,6 +456,7 @@ namespace EBSBrowser
         {
             try
             {
+                if (browser != null && browser.IsHiddenKeepAlive) return;
                 string u = URL != null ? URL.ToString() : "";
                 NativeMethods.Log("Nav", "DocumentComplete: URL=" + u);
             }

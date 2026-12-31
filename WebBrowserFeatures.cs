@@ -103,6 +103,8 @@ namespace EBSBrowser
                 SetRegistryDword(zoneDomains + @"\ebs", "https", 2);
                 SetRegistryDword(zoneDomains + @"\portal", "http", 2);
                 SetRegistryDword(zoneDomains + @"\portal", "https", 2);
+                SetRegistryDword(zoneDomains + @"\iam", "http", 2);
+                SetRegistryDword(zoneDomains + @"\iam", "https", 2);
 
                 // Zone 2 permissions: Enable ActiveX & scripting, disable Protected Mode
                 string zone2 = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\2";
@@ -129,11 +131,109 @@ namespace EBSBrowser
                 SetRegistryString(layersKey, @"C:\Program Files (x86)\Java\jre6\bin\jp2launcher.exe", "~ WIN7RTM");
                 SetRegistryString(layersKey, @"C:\Program Files (x86)\Java\jre6\bin\javaw.exe", "~ WIN7RTM");
                 SetRegistryString(layersKey, @"C:\Program Files (x86)\Java\jre6\bin\java.exe", "~ WIN7RTM");
+
+                // -------------------------------------------------------------
+                // 5. Ensure Out-of-Process JRE 6 deployment.properties Heap & OCSP Stability
+                // -------------------------------------------------------------
+                ConfigureJavaDeploymentProperties();
             }
             catch (Exception ex)
             {
                 // Registry configuration failure shouldn't crash the browser
                 Debug.WriteLine("ConfigureRegistryFeatures error: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Ensures out-of-process jp2launcher.exe (Oracle Forms JVM) has sufficient heap (-Xmx512m -XX:MaxPermSize=128m)
+        /// and skips dead 2011 OCSP certificate revocation endpoints, without inflating the in-process jp2iexp.dll bridge JVM.
+        /// Existing user -Xmx settings in deployment.properties are preserved.
+        /// </summary>
+        private static void ConfigureJavaDeploymentProperties()
+        {
+            try
+            {
+                string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                if (string.IsNullOrEmpty(userProfile)) return;
+
+                string propPath = Path.Combine(userProfile, @"AppData\LocalLow\Sun\Java\Deployment\deployment.properties");
+                if (!File.Exists(propPath)) return;
+
+                string[] lines = File.ReadAllLines(propPath, System.Text.Encoding.ASCII);
+                System.Collections.Generic.List<string> updated = new System.Collections.Generic.List<string>(lines);
+                System.Collections.Generic.HashSet<string> jre6Indices = new System.Collections.Generic.HashSet<string>();
+                System.Collections.Generic.Dictionary<string, int> argsLineByIndex = new System.Collections.Generic.Dictionary<string, int>();
+                bool hasRevocationSetting = false;
+                bool changed = false;
+
+                for (int i = 0; i < updated.Count; i++)
+                {
+                    string trimmed = updated[i].Trim();
+                    if (trimmed.StartsWith("#") || trimmed.Length == 0) continue;
+
+                    if (trimmed.StartsWith("deployment.security.revocation.check=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        hasRevocationSetting = true;
+                    }
+
+                    const string prefix = "deployment.javaws.jre.";
+                    if (trimmed.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        int dot = trimmed.IndexOf('.', prefix.Length);
+                        int eq = trimmed.IndexOf('=');
+                        if (dot > prefix.Length && eq > dot)
+                        {
+                            string idx = trimmed.Substring(prefix.Length, dot - prefix.Length);
+                            string prop = trimmed.Substring(dot + 1, eq - dot - 1);
+                            string val = trimmed.Substring(eq + 1);
+
+                            if ((prop.Equals("platform", StringComparison.OrdinalIgnoreCase) && val.Trim() == "1.6") ||
+                                (prop.Equals("path", StringComparison.OrdinalIgnoreCase) && val.IndexOf("jre6", StringComparison.OrdinalIgnoreCase) >= 0))
+                            {
+                                jre6Indices.Add(idx);
+                            }
+                            else if (prop.Equals("args", StringComparison.OrdinalIgnoreCase))
+                            {
+                                argsLineByIndex[idx] = i;
+                            }
+                        }
+                    }
+                }
+
+                const string defaultJre6Args = @"-Dsun.java2d.noddraw\=true -Dsun.java2d.d3d\=false -Dsun.java2d.dpiaware\=false -Xmx512m -XX\:MaxPermSize\=128m";
+                foreach (string idx in jre6Indices)
+                {
+                    int lineIdx;
+                    if (argsLineByIndex.TryGetValue(idx, out lineIdx))
+                    {
+                        string curLine = updated[lineIdx];
+                        if (curLine.IndexOf("-Xmx", StringComparison.OrdinalIgnoreCase) < 0)
+                        {
+                            updated[lineIdx] = "deployment.javaws.jre." + idx + ".args=" + defaultJre6Args;
+                            changed = true;
+                        }
+                    }
+                    else
+                    {
+                        updated.Add("deployment.javaws.jre." + idx + ".args=" + defaultJre6Args);
+                        changed = true;
+                    }
+                }
+
+                if (!hasRevocationSetting)
+                {
+                    updated.Add("deployment.security.revocation.check=NO_CHECK");
+                    changed = true;
+                }
+
+                if (changed)
+                {
+                    File.WriteAllLines(propPath, updated.ToArray(), System.Text.Encoding.ASCII);
+                    NativeMethods.Log("JavaConfig", "Updated JRE 6 deployment.properties for out-of-process Forms stability.");
+                }
+            }
+            catch
+            {
             }
         }
 

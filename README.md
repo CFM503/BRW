@@ -1,4 +1,4 @@
-# 中国燃气 - Oracle EBS 专属工作台 (v1.1.1)
+# 中国燃气 - Oracle EBS 专属工作台 (v1.1.5)
 
 [![Release](https://img.shields.io/github/v/release/CFM503/BRW?include_prereleases&style=flat-square)](https://github.com/CFM503/BRW/releases)
 
@@ -6,7 +6,16 @@
 
 ---
 
-## 🆕 v1.1.1 安全与稳定性加固
+## 🆕 v1.1.5 Java 稳定性根治与全天候无感续期
+
+- **根治进入 Java Forms 时 `jvm.dll` 闪退**：移除主进程 `_JAVA_OPTIONS` 中的 `-Xmx/-Xms` 并清理重复 `JAVA_TOOL_OPTIONS`，让进程内 `jp2iexp.dll` 桥接 JVM 保持原生 `-Xmx32m`（避免 32 位 2GB 地址空间碎片化引发 `jvm.dll+0x5E4E2` 空指针崩溃），同时自动确保独立进程 `jp2launcher.exe` 的 `deployment.properties` 拥有 `-Xmx512m -XX:MaxPermSize=128m` 与 `NO_CHECK` OCSP 策略。
+- **全天候免重登录（IAM 保温 + 后台无感换票）**：每次心跳周期同步保温 `iam.chinagasholdings.com` 会话；当达到 EBS 服务端 4 小时硬上限时，任意探针第一时间在后台静默执行 `/OA_HTML/ssologin` 换票（跨夜 IAM 同时过期且已存加密凭据时支持最多 1 次后台自动登录），全程无弹窗、不抢焦点；消除启动后未打开 EBS 时的残留 Cookie 误报。
+- **Java AWT 与 Forms 宿主页签保护**：`PulseFormsActivity` 仅在用户空闲 ≥15 秒、目标为 32 位 JRE 6 `SunAwtFrame` 且无模态 `Dialog` 时发送微脉冲，停止向 `frmservlet` 页签注入 `eval()`；点击“燃气门户”或地址栏跳转时自动切换/新建页签，防止误卸载正在运行的 Java Forms 页签；仅清理 JRE 6 进程，不误杀本机 64 位 JDK。
+- **主窗口防意外退出与退出崩溃修复**：结合 `WM_SYSCOMMAND(SC_CLOSE)` 与桌面活跃 Forms 窗口检测拦截非用户主动关闭请求；正常退出前提前还原 `ExitProcess` Hook，消除退出时的 `0xC0020001` 异常。
+
+---
+
+## 📜 v1.1.1 ~ v1.1.4 安全与体验演进
 
 - **保活 Cookie 路径修复**：按完整路径读取 WinINet Cookie（含 `Path=/OA_HTML` 等子路径 Cookie），解决特定环境下会话探针漏读 Cookie 的误判风险；内部状态改用线程安全快照，关闭防超时后不被在途异步结果覆盖。
 - **用户空闲检测（防打断录入）**：`SessionGuard` 自动点击前检查用户键鼠空闲时长（`forms-frame` 兜底需空闲 `>= 20s`，原生弹窗需 `>= 3s`），并增加同 URL 自动提交去重防抖。

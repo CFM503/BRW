@@ -146,22 +146,26 @@ namespace EBSBrowser
             public IntPtr FormsFrame = IntPtr.Zero;      // main Oracle Applications frame
         }
 
+        /// <summary>
+        /// True when any visible JRE 6 Oracle Forms window or dialog is currently open on the desktop.
+        /// Used by MainForm.OnFormClosing to prevent accidental closure when browser tabs navigated away from EBS.
+        /// </summary>
+        public static bool HasActiveFormsWindow()
+        {
+            try
+            {
+                JavaWindows jw = ScanJavaWindows();
+                return jw.FormsFrame != IntPtr.Zero || jw.DecisionDialog != IntPtr.Zero || jw.ErrorDialog != IntPtr.Zero;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static HashSet<uint> GetJavaPids()
         {
-            HashSet<uint> pids = new HashSet<uint>();
-            foreach (string name in new string[] { "jp2launcher", "java", "javaw" })
-            {
-                try
-                {
-                    foreach (Process p in Process.GetProcessesByName(name))
-                    {
-                        pids.Add((uint)p.Id);
-                        p.Dispose();
-                    }
-                }
-                catch { }
-            }
-            return pids;
+            return NativeMethods.GetJre6Pids();
         }
 
         private static JavaWindows ScanJavaWindows()
@@ -215,7 +219,7 @@ namespace EBSBrowser
                 {
                     result.FormsFrame = hWnd;
                 }
-                else if (result.FormsFrame == IntPtr.Zero && cls == "SunAwtFrame")
+                else if (result.FormsFrame == IntPtr.Zero && cls == "SunAwtFrame" && !string.IsNullOrEmpty(title))
                 {
                     NativeMethods.RECT r;
                     if (NativeMethods.GetWindowRect(hWnd, out r) && (r.Right - r.Left) > 600 && (r.Bottom - r.Top) > 400)
@@ -289,6 +293,12 @@ namespace EBSBrowser
             }
 
             if (state != SessionState.Expired) return;
+
+            // Wait calmly while KeepAliveService is performing silent background SSO / credential renewal
+            if (snap.SilentRecoveryInProgress)
+            {
+                return;
+            }
 
             // While expired, re-verify every 30 s (instead of every keep-alive period) for fast reaction
             if ((DateTime.Now - snap.LastCheckTime).TotalSeconds > 30)

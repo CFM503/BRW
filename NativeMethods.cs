@@ -129,6 +129,62 @@ namespace EBSBrowser
             }
         }
 
+        /// <summary>
+        /// Checks whether a running process is a 32-bit Java 6 / Plug-in runtime (jp2launcher or jre6 java/javaw),
+        /// avoiding unrelated 64-bit JDK / IDE Java processes on developer machines.
+        /// </summary>
+        public static bool IsJre6Process(Process p, string processName)
+        {
+            if (p == null) return false;
+            if (string.Equals(processName, "jp2launcher", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            try
+            {
+                // Note: EBSBrowser is 32-bit x86; querying MainModule on a 64-bit java.exe throws Win32Exception (299),
+                // which safely excludes 64-bit JDK processes while matching 32-bit JRE 6 processes.
+                ProcessModule mod = p.MainModule;
+                string file = mod != null ? mod.FileName : null;
+                if (string.IsNullOrEmpty(file)) return false;
+                return file.IndexOf(@"\jre6\", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                       file.IndexOf("1.6.0", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                       file.IndexOf("jre1.6", StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Returns PIDs of active JRE 6 / Java Plug-in processes hosting Oracle Forms applets.
+        /// </summary>
+        public static System.Collections.Generic.HashSet<uint> GetJre6Pids()
+        {
+            System.Collections.Generic.HashSet<uint> pids = new System.Collections.Generic.HashSet<uint>();
+            foreach (string name in new string[] { "jp2launcher", "java", "javaw" })
+            {
+                try
+                {
+                    foreach (Process p in Process.GetProcessesByName(name))
+                    {
+                        using (p)
+                        {
+                            if (IsJre6Process(p, name))
+                            {
+                                pids.Add((uint)p.Id);
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+            return pids;
+        }
+
         public static void CleanZombieJavaProcesses(bool skipIfOtherBrowserRunning = false)
         {
             try
@@ -156,7 +212,10 @@ namespace EBSBrowser
                         {
                             try
                             {
-                                p.Kill();
+                                if (IsJre6Process(p, name))
+                                {
+                                    p.Kill();
+                                }
                             }
                             catch
                             {
@@ -381,16 +440,51 @@ namespace EBSBrowser
         #endregion
 
         /// <summary>
-        /// Tier 2: Real Forms activity pulse down to SunAwtCanvas and SunAwtFrame message pump
+        /// Tier 2: Real Forms activity pulse down to SunAwtCanvas and SunAwtFrame message pump.
+        /// Restricted strictly to JRE 6 SunAwtFrame windows while the user is idle and no modal SunAwtDialog is active.
         /// </summary>
         public static int PulseFormsActivity()
         {
             int pulsedCount = 0;
             try
             {
+                // Do not inject synthetic mouse/key messages while the user is actively moving/typing
+                double idleSec = GetUserIdleSeconds();
+                if (idleSec < 15.0) return 0;
+
+                System.Collections.Generic.HashSet<uint> jrePids = GetJre6Pids();
+                if (jrePids.Count == 0) return 0;
+
+                // Skip any Java PID that currently displays a visible modal SunAwtDialog (e.g. alert/decision/LOV dialog)
+                // so synthetic messages never interfere with modal dialog focus or AWT window teardown.
+                System.Collections.Generic.HashSet<uint> dialogPids = new System.Collections.Generic.HashSet<uint>();
                 EnumWindows(delegate (IntPtr hWnd, IntPtr lParam)
                 {
                     if (!IsWindowVisible(hWnd)) return true;
+                    uint pid;
+                    GetWindowThreadProcessId(hWnd, out pid);
+                    if (!jrePids.Contains(pid)) return true;
+
+                    StringBuilder csc = new StringBuilder(128);
+                    GetClassName(hWnd, csc, 128);
+                    if (csc.ToString().IndexOf("Dialog", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        dialogPids.Add(pid);
+                    }
+                    return true;
+                }, IntPtr.Zero);
+
+                EnumWindows(delegate (IntPtr hWnd, IntPtr lParam)
+                {
+                    if (!IsWindowVisible(hWnd)) return true;
+                    uint pid;
+                    GetWindowThreadProcessId(hWnd, out pid);
+                    if (!jrePids.Contains(pid) || dialogPids.Contains(pid)) return true;
+
+                    StringBuilder clsSb = new StringBuilder(128);
+                    GetClassName(hWnd, clsSb, 128);
+                    if (!string.Equals(clsSb.ToString(), "SunAwtFrame", StringComparison.Ordinal)) return true;
+
                     StringBuilder sb = new StringBuilder(256);
                     GetWindowText(hWnd, sb, 256);
                     string title = sb.ToString();
@@ -399,6 +493,7 @@ namespace EBSBrowser
                        (title.IndexOf("Oracle Applications", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         title.IndexOf("Oracle Developer Forms", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         title.IndexOf("Oracle Forms", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        title.IndexOf("Oracle 应用", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         title.IndexOf("EBSPROD", StringComparison.OrdinalIgnoreCase) >= 0))
                     {
                         // 1. Post to top-level SunAwtFrame
@@ -407,27 +502,22 @@ namespace EBSBrowser
                         PostMessage(hWnd, WM_MOUSEMOVE, IntPtr.Zero, pt1);
                         PostMessage(hWnd, WM_MOUSEMOVE, IntPtr.Zero, pt2);
 
-                        if (GetUserIdleSeconds() >= 10)
-                        {
-                            PostMessage(hWnd, WM_KEYDOWN, (IntPtr)VK_SHIFT, IntPtr.Zero);
-                            PostMessage(hWnd, WM_KEYUP, (IntPtr)VK_SHIFT, unchecked((IntPtr)(int)0xC0000001));
-                        }
+                        PostMessage(hWnd, WM_KEYDOWN, (IntPtr)VK_SHIFT, IntPtr.Zero);
+                        PostMessage(hWnd, WM_KEYUP, (IntPtr)VK_SHIFT, unchecked((IntPtr)(int)0xC0000001));
 
-                        // 2. Also post to internal SunAwtCanvas controls
+                        // 2. Also post to visible internal SunAwtCanvas controls
                         EnumChildWindows(hWnd, delegate (IntPtr childHwnd, IntPtr lChild)
                         {
-                            StringBuilder csc = new StringBuilder(256);
-                            GetClassName(childHwnd, csc, 256);
-                            if (csc.ToString().IndexOf("Canvas", StringComparison.OrdinalIgnoreCase) >= 0)
+                            if (!IsWindowVisible(childHwnd)) return true;
+                            StringBuilder csc = new StringBuilder(128);
+                            GetClassName(childHwnd, csc, 128);
+                            if (string.Equals(csc.ToString(), "SunAwtCanvas", StringComparison.Ordinal))
                             {
                                 PostMessage(childHwnd, WM_MOUSEMOVE, IntPtr.Zero, pt1);
                                 PostMessage(childHwnd, WM_MOUSEMOVE, IntPtr.Zero, pt2);
                             }
                             return true;
                         }, IntPtr.Zero);
-
-                        // NOTE: the former global keybd_event(Shift) "foreground pulse" was removed:
-                        // it injected keystrokes into whatever app the user was typing in.
 
                         pulsedCount++;
                     }
@@ -503,6 +593,7 @@ namespace EBSBrowser
         private delegate void ExitProcessDelegate(uint uExitCode);
 
         private static readonly object exitHookLock = new object();
+        private static volatile bool exitHookInstalled = false;
         private static UnhandledExceptionFilterCallback uefCallback;
         private static ExitProcessDelegate exitProcessHookDelegate;
         private static byte[] originalExitProcessBytes = new byte[5];
@@ -540,6 +631,7 @@ namespace EBSBrowser
                             Marshal.Copy(patch, 0, pExitProcess, 5);
                             FlushInstructionCache(GetCurrentProcess(), pExitProcess, (UIntPtr)5);
                             VirtualProtect(pExitProcess, (UIntPtr)5, oldProt, out oldProt);
+                            exitHookInstalled = true;
                             Log("System", "ExitProcess hook installed successfully.");
                         }
                     }
@@ -548,6 +640,33 @@ namespace EBSBrowser
             catch (Exception ex)
             {
                 Log("CrashHandlerInit", ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Authorizes normal process termination and restores kernel32!ExitProcess before CLR shutdown
+        /// so CorExitProcess does not re-enter the managed hook delegate (which causes 0xC0020001).
+        /// </summary>
+        public static void RestoreExitProcessHook()
+        {
+            AllowProcessExit = true;
+            try
+            {
+                lock (exitHookLock)
+                {
+                    if (!exitHookInstalled || pExitProcess == IntPtr.Zero) return;
+                    uint oldProt;
+                    if (VirtualProtect(pExitProcess, (UIntPtr)5, PAGE_EXECUTE_READWRITE, out oldProt))
+                    {
+                        Marshal.Copy(originalExitProcessBytes, 0, pExitProcess, 5);
+                        FlushInstructionCache(GetCurrentProcess(), pExitProcess, (UIntPtr)5);
+                        VirtualProtect(pExitProcess, (UIntPtr)5, oldProt, out oldProt);
+                        exitHookInstalled = false;
+                    }
+                }
+            }
+            catch
+            {
             }
         }
 
@@ -579,16 +698,7 @@ namespace EBSBrowser
                 if (AllowProcessExit)
                 {
                     Log("ExitProcess", string.Format("Legitimate exit confirmed with code {0}. Exiting cleanly.", uExitCode));
-                    lock (exitHookLock)
-                    {
-                        uint oldProt;
-                        if (VirtualProtect(pExitProcess, (UIntPtr)5, PAGE_EXECUTE_READWRITE, out oldProt))
-                        {
-                            Marshal.Copy(originalExitProcessBytes, 0, pExitProcess, 5);
-                            FlushInstructionCache(GetCurrentProcess(), pExitProcess, (UIntPtr)5);
-                            VirtualProtect(pExitProcess, (UIntPtr)5, oldProt, out oldProt);
-                        }
-                    }
+                    RestoreExitProcessHook();
                     ExitProcess(uExitCode);
                     return;
                 }

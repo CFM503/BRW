@@ -6,7 +6,7 @@ namespace EBSBrowser
 {
     public class MainForm : Form
     {
-        public const string AppVersion = "1.1.4";
+        public const string AppVersion = "1.1.5";
         private AppConfig config;
         private TabControl tabControl;
 
@@ -41,6 +41,7 @@ namespace EBSBrowser
         private readonly System.Collections.Generic.Dictionary<TabPage, bool> tabKeepAliveOverrides = new System.Collections.Generic.Dictionary<TabPage, bool>();
         private NotifyIcon trayIcon;
         private Font boldTabFont;
+        private DateTime lastUserScCloseTime = DateTime.MinValue;
 
         public MainForm(string initialUrl = null)
         {
@@ -104,10 +105,10 @@ namespace EBSBrowser
             btnRefresh.Click += delegate { RefreshBrowserSafely(GetCurrentBrowser()); };
 
             btnHome = new ToolStripButton("🏠 燃气门户");
-            btnHome.ToolTipText = "返回登录门户首页";
+            btnHome.ToolTipText = "返回登录门户首页（若当前页签承载 Java 表单则自动切换/新建页签保护表单）";
             btnHome.Font = new Font(this.Font, FontStyle.Bold);
             btnHome.ForeColor = Color.FromArgb(0, 91, 172);
-            btnHome.Click += delegate { NavigateTo(config.HomeUrl); };
+            btnHome.Click += delegate { OpenOrSwitchToHomeTab(); };
 
             btnNewTab = new ToolStripButton("➕ 新页签");
             btnNewTab.ToolTipText = "新建标签页 (Ctrl+T)";
@@ -281,7 +282,7 @@ namespace EBSBrowser
         private void MainForm_Load(object sender, EventArgs e)
         {
             NativeMethods.PreventSleep();
-            KeepAliveService.SetConfiguredHomeUrl(config.HomeUrl);
+            KeepAliveService.Initialize(this, delegate { return config; });
 
             // Create first tab
             CreateNewTab("中国燃气门户", config.HomeUrl, true);
@@ -350,6 +351,13 @@ namespace EBSBrowser
                 snap.PortalState,
                 snap.LastPortalDetail ?? "未知");
             lblKeepAlive.ToolTipText = tip;
+            if (snap.SilentRecoveryInProgress)
+            {
+                lblKeepAlive.Text = "⚡ 正在后台静默续期 EBS…";
+                lblKeepAlive.ForeColor = Color.FromArgb(0, 102, 204);
+                if (pnlSessionAlert != null) pnlSessionAlert.Visible = false;
+                return;
+            }
             switch (s)
             {
                 case SessionState.Alive:
@@ -364,8 +372,21 @@ namespace EBSBrowser
                     if (pnlSessionAlert != null && !sessionAlertDismissed) pnlSessionAlert.Visible = true;
                     break;
                 default:
-                    lblKeepAlive.Text = string.Format("⚡ 防超时: 待确认 ({0:HH:mm})", snap.LastCheckTime);
-                    lblKeepAlive.ForeColor = Color.FromArgb(160, 110, 0);
+                    if (!snap.EbsSeen && snap.PortalState == SessionState.Alive)
+                    {
+                        lblKeepAlive.Text = "⚡ 门户在线 (待进入 EBS)";
+                        lblKeepAlive.ForeColor = Color.FromArgb(16, 128, 64);
+                    }
+                    else if (snap.LastCheckTime == DateTime.MinValue)
+                    {
+                        lblKeepAlive.Text = "⚡ 防超时: 守护中";
+                        lblKeepAlive.ForeColor = Color.FromArgb(16, 128, 64);
+                    }
+                    else
+                    {
+                        lblKeepAlive.Text = string.Format("⚡ 防超时: 待确认 ({0:HH:mm})", snap.LastCheckTime);
+                        lblKeepAlive.ForeColor = Color.FromArgb(160, 110, 0);
+                    }
                     break;
             }
         }
@@ -507,14 +528,15 @@ namespace EBSBrowser
                 }
 
                 // Auto-close orphan tabs that were only opened to trigger an EBS/file download (e.g. FNDWRR.exe)
-                // and ended up on IE's "导航已取消" (navcancl.htm) page.
+                // and ended up on IE's "导航已取消" (navcancl.htm) page, or EBS's close.jsp helper tab.
                 string docTitleNow = b.DocumentTitle ?? "";
+                bool isFndCloseHelper = completedUrl.IndexOf("/OA_HTML/jsp/fnd/close.jsp", StringComparison.OrdinalIgnoreCase) >= 0;
                 bool isNavCanceled =
                     docTitleNow == "导航已取消" ||
                     docTitleNow == "Navigation Canceled" ||
                     completedUrl.IndexOf("navcancl.htm", StringComparison.OrdinalIgnoreCase) >= 0;
 
-                if (isNavCanceled && page != tabControl.TabPages[0] && tabControl.TabPages.Count > 1 && !b.CanGoBack)
+                if ((isNavCanceled || isFndCloseHelper) && page != tabControl.TabPages[0] && tabControl.TabPages.Count > 1 && (!b.CanGoBack || isFndCloseHelper))
                 {
                     Timer closeTimer = new Timer();
                     closeTimer.Interval = 600;
@@ -525,12 +547,14 @@ namespace EBSBrowser
                         try
                         {
                             if (!b.IsDisposed && tabControl.TabPages.Contains(page) &&
-                                page != tabControl.TabPages[0] && tabControl.TabPages.Count > 1 && !b.CanGoBack)
+                                page != tabControl.TabPages[0] && tabControl.TabPages.Count > 1)
                             {
                                 string curTitle = b.DocumentTitle ?? "";
-                                if (curTitle == "导航已取消" || curTitle == "Navigation Canceled")
+                                string curU = b.Url != null ? b.Url.ToString() : "";
+                                if (curU.IndexOf("/OA_HTML/jsp/fnd/close.jsp", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                    (!b.CanGoBack && (curTitle == "导航已取消" || curTitle == "Navigation Canceled")))
                                 {
-                                    NativeMethods.Log("TabCleanup", "Auto-closed canceled download tab: " + (b.Url != null ? b.Url.ToString() : ""));
+                                    NativeMethods.Log("TabCleanup", "Auto-closed helper/canceled tab: " + curU);
                                     CloseTab(page, false);
                                 }
                             }
@@ -673,14 +697,16 @@ namespace EBSBrowser
 
                     string tabUrl = (b.Url != null) ? b.Url.ToString() : "";
                     string tabTitle = b.DocumentTitle ?? "";
-                    bool isEbs = (tabUrl.IndexOf("/OA_HTML/", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    bool isFndCloseHelper = tabUrl.IndexOf("/OA_HTML/jsp/fnd/close.jsp", StringComparison.OrdinalIgnoreCase) >= 0;
+                    bool isEbs = !isFndCloseHelper &&
+                                 (tabUrl.IndexOf("/OA_HTML/", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                   tabUrl.IndexOf("frmservlet", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                   tabUrl.IndexOf("/forms/", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                   tabTitle.IndexOf("Oracle", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                   tabTitle.IndexOf("EBS", StringComparison.OrdinalIgnoreCase) >= 0);
 
-                    // If it is an EBS Form or was created recently (< 30s) or is busy, NEVER auto-close it!
-                    if (isEbs || (DateTime.Now - tabCreatedTime).TotalSeconds < 30 || b.IsBusy)
+                    // If it is an EBS Form or was created recently (< 30s, except explicit close.jsp) or is busy, NEVER auto-close it!
+                    if (isEbs || (!isFndCloseHelper && (DateTime.Now - tabCreatedTime).TotalSeconds < 30) || b.IsBusy)
                     {
                         NativeMethods.Log("WindowClosing", "Ignored close request for active/recent EBS session.");
                         return;
@@ -719,13 +745,17 @@ namespace EBSBrowser
             {
                 string url = (b.Url != null) ? b.Url.ToString() : "";
                 string title = b.DocumentTitle ?? "";
-                if (url.IndexOf("/OA_HTML/", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    url.IndexOf("frmservlet", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                bool isFormsHost = IsFormsAppletHostBrowser(b);
+                if (isFormsHost ||
+                    url.IndexOf("/OA_HTML/", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     title.IndexOf("Oracle", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     title.IndexOf("EBS", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
+                    string warnMsg = isFormsHost
+                        ? "该页签承载着正在运行的 Oracle Forms Java 表单插件，关闭此页签将导致 Java 表单窗口立即强制退出！\r\n\r\n确定要关闭此页签吗？"
+                        : "该页签正在运行 Oracle EBS 业务页面，确定要关闭此页签吗？";
                     DialogResult dr = MessageBox.Show(
-                        "该页签正在运行 Oracle EBS 业务，关闭将导致 Java 表单立即退出！\r\n\r\n确定要关闭此页签吗？",
+                        warnMsg,
                         "安全关闭确认",
                         MessageBoxButtons.YesNo,
                         MessageBoxIcon.Warning,
@@ -868,6 +898,42 @@ namespace EBSBrowser
 
         #region Navigation & Actions
 
+        private static bool IsFormsAppletHostBrowser(ExtendedWebBrowser b)
+        {
+            if (b == null || b.IsDisposed || b.Url == null) return false;
+            string u = b.Url.ToString();
+            return u.IndexOf("frmservlet", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   u.IndexOf("runforms.jsp", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private void OpenOrSwitchToHomeTab()
+        {
+            ExtendedWebBrowser cur = GetCurrentBrowser();
+            if (!IsFormsAppletHostBrowser(cur))
+            {
+                NavigateTo(config.HomeUrl);
+                return;
+            }
+
+            // Never navigate a live Forms Applet host tab away (unloading the <object> tag kills Oracle Forms!).
+            // Switch to an existing portal tab if present, otherwise open a new tab.
+            Uri homeUri;
+            string homeHost = Uri.TryCreate(config.HomeUrl, UriKind.Absolute, out homeUri) ? homeUri.Host : "portal.chinagasholdings.com";
+            foreach (TabPage p in tabControl.TabPages)
+            {
+                ExtendedWebBrowser eb = p.Tag as ExtendedWebBrowser;
+                if (eb != null && !eb.IsDisposed && eb.Url != null && !IsFormsAppletHostBrowser(eb) &&
+                    string.Equals(eb.Url.Host, homeHost, StringComparison.OrdinalIgnoreCase))
+                {
+                    tabControl.SelectedTab = p;
+                    lblStatus.Text = "已切换至门户页签（已保护 Java 表单宿主页签不被关闭）";
+                    return;
+                }
+            }
+            CreateNewTab("中国燃气门户", config.HomeUrl, true);
+            lblStatus.Text = "已在新页签打开门户（已保护 Java 表单宿主页签不被卸载）";
+        }
+
         private void NavigateTo(string url)
         {
             if (string.IsNullOrEmpty(url)) return;
@@ -879,6 +945,13 @@ namespace EBSBrowser
             }
 
             ExtendedWebBrowser b = GetCurrentBrowser();
+            if (IsFormsAppletHostBrowser(b))
+            {
+                CreateNewTab("新页签", target, true);
+                lblStatus.Text = "已在新页签打开网址（保护运行中的 Java 表单宿主页签不被卸载）";
+                return;
+            }
+
             if (b != null)
             {
                 try
@@ -917,11 +990,18 @@ namespace EBSBrowser
 
         private void BtnClearSession_Click(object sender, EventArgs e)
         {
-            if (MessageBox.Show("是否确认清除当前浏览器会话与 Cookie？\r\n（清除后将清理后台残留的 Java 进程并重新加载登录页面）", "重置会话确认", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+            if (MessageBox.Show("是否确认清除当前浏览器会话与 Cookie？\r\n（清除后将关闭当前 JRE 6 表单进程并重新加载门户登录页面）", "重置会话确认", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
             {
+                KeepAliveService.ResetSessionState();
                 NativeMethods.ClearSession();
                 NativeMethods.CleanZombieJavaProcesses();
-                NavigateTo(config.HomeUrl);
+                if (pnlSessionAlert != null) pnlSessionAlert.Visible = false;
+                ExtendedWebBrowser b = GetCurrentBrowser();
+                if (b != null && !b.IsDisposed)
+                {
+                    txtUrl.Text = config.HomeUrl;
+                    b.Navigate(config.HomeUrl);
+                }
             }
         }
 
@@ -948,127 +1028,16 @@ namespace EBSBrowser
             }
         }
 
-        private static string EscapeJsString(string s)
+        private void TryAutoFillCredentials(ExtendedWebBrowser targetBrowser)
         {
-            if (string.IsNullOrEmpty(s)) return "";
-            return s.Replace("\\", "\\\\")
-                    .Replace("'", "\\'")
-                    .Replace("\"", "\\\"")
-                    .Replace("\r", "\\r")
-                    .Replace("\n", "\\n")
-                    .Replace("\t", "\\t")
-                    .Replace("\u2028", "\\u2028")
-                    .Replace("\u2029", "\\u2029");
-        }
-
-        private void TryAutoFillCredentials(ExtendedWebBrowser targetBrowser, int retryAttempt = 0)
-        {
-            try
-            {
-                if (!config.AutoFillLogin) return;
-                if (string.IsNullOrEmpty(config.SavedUsername) || string.IsNullOrEmpty(config.SavedPasswordCipher)) return;
-                if (targetBrowser == null || targetBrowser.IsDisposed || targetBrowser.Document == null || targetBrowser.Url == null) return;
-
-                // Strictly verify scheme + enterprise domain allowlist before injecting credentials
-                if (!KeepAliveService.IsTrustedCredentialUri(targetBrowser.Url)) return;
-
-                string plainPassword = CredentialManager.DecryptPassword(config.SavedPasswordCipher);
-                if (string.IsNullOrEmpty(plainPassword)) return;
-
-                string safeUser = EscapeJsString(config.SavedUsername);
-                string safePwd = EscapeJsString(plainPassword);
-
-                string script = "(function(){" +
-                    "try{" +
-                    "  var user = '" + safeUser + "';" +
-                    "  var pwd = '" + safePwd + "';" +
-                    "  var pwdInputs = document.querySelectorAll('input[type=\"password\"]');" +
-                    "  if(pwdInputs.length > 0){" +
-                    "    var pwdInp = pwdInputs[0];" +
-                    "    var form = pwdInp.form || document;" +
-                    "    var txtInputs = form.querySelectorAll('input[type=\"text\"], input:not([type])');" +
-                    "    for(var i=0; i<txtInputs.length; i++){" +
-                    "      var inp = txtInputs[i];" +
-                    "      if(inp.offsetParent !== null && !inp.readOnly && !inp.disabled){" +
-                    "        inp.value = user;" +
-                    "        var evt1 = document.createEvent('HTMLEvents'); evt1.initEvent('input', true, true); inp.dispatchEvent(evt1);" +
-                    "        var evt2 = document.createEvent('HTMLEvents'); evt2.initEvent('change', true, true); inp.dispatchEvent(evt2);" +
-                    "        break;" +
-                    "      }" +
-                    "    }" +
-                    "    pwdInp.value = pwd;" +
-                    "    var pevt1 = document.createEvent('HTMLEvents'); pevt1.initEvent('input', true, true); pwdInp.dispatchEvent(pevt1);" +
-                    "    var pevt2 = document.createEvent('HTMLEvents'); pevt2.initEvent('change', true, true); pwdInp.dispatchEvent(pevt2);" +
-                    "    return 'filled';" +
-                    "  }" +
-                    "}catch(e){}" +
-                    "return '';" +
-                    "})();";
-                object filled = targetBrowser.Document.InvokeScript("eval", new object[] { script });
-
-                string pageUrl = targetBrowser.Url.AbsoluteUri;
-                if (!"filled".Equals(filled as string))
-                {
-                    // Retry briefly on SPA login pages (e.g. iam.chinagasholdings.com/ac/#/index) that render inputs after DocumentCompleted
-                    if (retryAttempt < 4 &&
-                        (pageUrl.IndexOf("iam.", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                         pageUrl.IndexOf("login", StringComparison.OrdinalIgnoreCase) >= 0))
-                    {
-                        string expectedUrl = pageUrl;
-                        Timer spaTimer = new Timer();
-                        spaTimer.Interval = 700;
-                        spaTimer.Tick += delegate
-                        {
-                            spaTimer.Stop();
-                            spaTimer.Dispose();
-                            try
-                            {
-                                if (!targetBrowser.IsDisposed && targetBrowser.Url != null &&
-                                    string.Equals(targetBrowser.Url.AbsoluteUri, expectedUrl, StringComparison.OrdinalIgnoreCase))
-                                {
-                                    TryAutoFillCredentials(targetBrowser, retryAttempt + 1);
-                                }
-                            }
-                            catch { }
-                        };
-                        spaTimer.Start();
-                    }
-                    return;
-                }
-
-                // During an active session rescue (after 【是】 or 1-click re-auth was clicked), also submit the form,
-                // limited per episode so a wrong password can never lock the account.
-                if (SessionGuard.IsRescueActive && SessionGuard.TryConsumeLoginSubmit(pageUrl))
-                {
-                    string submitScript = "(function(){" +
-                        "try{" +
-                        "  var p = document.querySelector('input[type=\"password\"]');" +
-                        "  if(!p) return '';" +
-                        "  var f = p.form;" +
-                        "  var root = f || document;" +
-                        "  var btn = root.querySelector('input[type=\"submit\"], button[type=\"submit\"], input[type=\"image\"]');" +
-                        "  if(!btn){" +
-                        "    var cands = root.querySelectorAll('button, input[type=\"button\"], a');" +
-                        "    for(var i=0;i<cands.length;i++){" +
-                        "      var t = (cands[i].innerText || cands[i].value || '');" +
-                        "      if(/登录|登 录|Login|Log In|Sign In/i.test(t)){ btn = cands[i]; break; }" +
-                        "    }" +
-                        "  }" +
-                        "  if(btn){ btn.click(); return 'clicked'; }" +
-                        "  if(f){ f.submit(); return 'submitted'; }" +
-                        "}catch(e){}" +
-                        "return '';" +
-                        "})();";
-                    string submitResult = targetBrowser.Document.InvokeScript("eval", new object[] { submitScript }) as string;
-                    if (submitResult == "clicked" || submitResult == "submitted")
-                    {
-                        SessionGuard.NotifyLoginSubmitted(pageUrl + " => " + submitResult);
-                    }
-                }
-            }
-            catch
-            {
-            }
+            bool rescue = SessionGuard.IsRescueActive;
+            KeepAliveService.TryAutoFillBrowser(
+                targetBrowser,
+                config,
+                rescue,
+                rescue,
+                SessionGuard.TryConsumeLoginSubmit,
+                SessionGuard.NotifyLoginSubmitted);
         }
 
         #endregion
@@ -1169,8 +1138,27 @@ namespace EBSBrowser
                     return false;
                 }
 
+                // Do NOT run eval() XHR scripts inside live Oracle Forms Applet host pages (frmservlet / runforms.jsp);
+                // KeepAliveService + hiddenBrowser already maintain EBS ICX cookies without churning MSHTML/LiveConnect.
+                if (IsFormsAppletHostBrowser(targetBrowser))
+                {
+                    return false;
+                }
+
+                string curUrl = targetBrowser.Url != null ? targetBrowser.Url.ToString() : "";
+                if (curUrl.IndexOf("code=", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    curUrl.IndexOf("icx_ticket=", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    curUrl.IndexOf("logout", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    curUrl.IndexOf("authnEngine", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    curUrl.IndexOf("authenticate", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    curUrl.IndexOf("ssologin", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    curUrl.IndexOf("navcancl", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return false;
+                }
+
                 KeepAliveSnapshot snap = KeepAliveService.GetSnapshot();
-                string skipEbsXhr = snap.State == SessionState.Expired ? "true" : "false";
+                string skipEbsXhr = (snap.State == SessionState.Expired || snap.SilentRecoveryInProgress) ? "true" : "false";
                 string skipPortalXhr = snap.PortalState == SessionState.Expired ? "true" : "false";
 
                 // Send dynamic XHR request to refresh EBS / portal / general web sessions
@@ -1309,7 +1297,7 @@ namespace EBSBrowser
         {
             NativeMethods.Log("FormClosing", string.Format("OnFormClosing called, CloseReason: {0}", e.CloseReason));
 
-            // Block external / COM / MSHTML initiated closures (e.g. window.close() sending WM_CLOSE to host form)
+            // Block external / COM / MSHTML initiated closures (e.g. CloseReason.None)
             if (e.CloseReason == CloseReason.None)
             {
                 e.Cancel = true;
@@ -1319,32 +1307,63 @@ namespace EBSBrowser
 
             if (e.CloseReason == CloseReason.UserClosing)
             {
-                bool hasEbs = false;
-                foreach (TabPage p in tabControl.TabPages)
+                bool isUserScClose = (DateTime.Now - lastUserScCloseTime).TotalSeconds < 5.0;
+                bool hasActiveForms = SessionGuard.HasActiveFormsWindow();
+                bool hasEbs = hasActiveForms;
+
+                if (!hasEbs)
                 {
-                    ExtendedWebBrowser eb = p.Tag as ExtendedWebBrowser;
-                    if (eb != null)
+                    foreach (TabPage p in tabControl.TabPages)
                     {
-                        string u = (eb.Url != null) ? eb.Url.ToString() : "";
-                        string t = eb.DocumentTitle ?? "";
-                        if (u.IndexOf("/OA_HTML/", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            u.IndexOf("frmservlet", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            t.IndexOf("Oracle", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            t.IndexOf("EBS", StringComparison.OrdinalIgnoreCase) >= 0)
+                        ExtendedWebBrowser eb = p.Tag as ExtendedWebBrowser;
+                        if (eb != null)
                         {
-                            hasEbs = true;
-                            break;
+                            string u = (eb.Url != null) ? eb.Url.ToString() : "";
+                            string t = eb.DocumentTitle ?? "";
+                            if (u.IndexOf("/OA_HTML/", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                u.IndexOf("frmservlet", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                t.IndexOf("Oracle", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                t.IndexOf("EBS", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                hasEbs = true;
+                                break;
+                            }
                         }
                     }
+                }
+
+                // If WM_CLOSE arrived without WM_SYSCOMMAND(SC_CLOSE) while the screen is locked, block it outright
+                if (!isUserScClose && NativeMethods.IsDesktopLocked())
+                {
+                    e.Cancel = true;
+                    NativeMethods.Log("FormClosing", "BLOCKED unsolicited WM_CLOSE while desktop is locked.");
+                    return;
                 }
 
                 if (hasEbs)
                 {
                     DialogResult dr = MessageBox.Show(
-                        "当前正在运行 Oracle EBS 业务表单，退出工作台将导致表单立即断开并可能丢失未保存数据！\r\n\r\n确定要退出吗？",
+                        "当前正在运行 Oracle EBS 业务或 Java 表单窗口，退出工作台将导致表单立即断开并可能丢失未保存数据！\r\n\r\n确定要退出吗？",
                         "退出确认",
                         MessageBoxButtons.YesNo,
                         MessageBoxIcon.Warning,
+                        MessageBoxDefaultButton.Button2);
+                    if (dr != DialogResult.Yes)
+                    {
+                        lastUserScCloseTime = DateTime.MinValue;
+                        e.Cancel = true;
+                        return;
+                    }
+                }
+                else if (!isUserScClose)
+                {
+                    // Guard against unsolicited programmatic WM_CLOSE from ActiveX/scripts even when only Portal is open
+                    NativeMethods.Log("FormClosing", "WM_CLOSE received without prior SC_CLOSE; prompting user confirmation.");
+                    DialogResult dr = MessageBox.Show(
+                        "收到外部或非标题栏触发的关闭请求，确定要退出 EBS 专用工作台吗？",
+                        "防意外退出确认",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Question,
                         MessageBoxDefaultButton.Button2);
                     if (dr != DialogResult.Yes)
                     {
@@ -1357,12 +1376,14 @@ namespace EBSBrowser
             // Legitimate exit allowed
             try
             {
+                if (keepAliveTimer != null) { keepAliveTimer.Stop(); keepAliveTimer.Dispose(); keepAliveTimer = null; }
+                SessionGuard.Stop();
                 NativeMethods.RestoreSleep();
                 if (trayIcon != null) { trayIcon.Visible = false; trayIcon.Dispose(); trayIcon = null; }
                 KeepAliveService.DisposeHiddenBrowser();
             }
             catch {}
-            NativeMethods.AllowProcessExit = true;
+            NativeMethods.RestoreExitProcessHook();
             base.OnFormClosing(e);
         }
 
@@ -1379,9 +1400,17 @@ namespace EBSBrowser
         protected override void WndProc(ref Message m)
         {
             const int WM_CLOSE = 0x0010;
-            if (m.Msg == WM_CLOSE)
+            const int WM_SYSCOMMAND = 0x0112;
+            const int SC_CLOSE = 0xF060;
+
+            if (m.Msg == WM_SYSCOMMAND && ((int)m.WParam.ToInt64() & 0xFFF0) == SC_CLOSE)
             {
-                NativeMethods.Log("WndProc", "WM_CLOSE message received.");
+                lastUserScCloseTime = DateTime.Now;
+            }
+            else if (m.Msg == WM_CLOSE)
+            {
+                bool hasScClose = (DateTime.Now - lastUserScCloseTime).TotalSeconds < 5.0;
+                NativeMethods.Log("WndProc", "WM_CLOSE message received. viaSysCommand=" + hasScClose);
             }
             base.WndProc(ref m);
         }
